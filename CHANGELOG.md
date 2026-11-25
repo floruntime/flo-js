@@ -7,15 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-The server's op table hash is now `0xaaef4dfa38d45632`, the hash of flo `0bc90b34`; this SDK and older servers refuse each other.
+The server's op table hash is now `0x3d5d24f04b93fe12`, the hash of flo `bf2204b2` (v0.1.0-dev.24); this SDK and older servers refuse each other.
 
 ### Changed (breaking)
 
 - `workflow.history(runId, { limit?, cursor?, newestFirst? })` returns one page (`RunHistoryPage`: `events`, `hasMore`, `cursor`, null on the last page) instead of an array of `WorkflowHistoryEvent`, and is sent as the server's table op `workflow.history` (0x345); the old `[limit]` value is refused. An event (`RunHistoryEvent`) is `{ type, detail, extra, timestampMs }`: `detail` is bytes (was a string) and `timestampMs` a bigint (was `timestamp`, a number). `WorkflowHistoryOptions` and `WorkflowHistoryEvent` are gone. Each option omitted is the server's default: 100 events oldest first from the start. `limit` is 1 to 1000; 0 is refused before it is sent.
+- `ActionInfo` follows the server's new answer: `pending`, `running`, `completed`, `failed` and `timedOut` are always there and count every run; `latencyCount` is always there, and `latencySampled` says the latencies are of the newest completed runs only. `ready`, `readyCapped` and `tooManyRuns` are gone.
 - `Reason.TooManyActions` (33), `TooManyWorkflowDefinitions` (34) and `TooManyWorkflowRuns` (35) are gone; the server no longer counts actions, definitions or runs against fixed caps. A register past the node's memory is refused `LimitError` with `Reason.MemoryBudget` (32). Nothing renumbers.
 
 ### Added
 
+- `action.listRuns(name, { limit?, after? })` (`OpCode.ActionListRuns`, 0x304): a page of an action's runs, newest first (`ActionRunListResult`: `runs`, `cursor`, null on the last page), `limit` 1 to 1024 (`MAX_ACTION_LIST_RUNS_LIMIT`). A page can hold none while more follow.
+- `action.runDelete(runId)` (0x311) and `workflow.runDelete(runId)` (0x34b): delete an ended run and its history. A run that hasn't ended is refused with `Reason.RunLive` (39), which `isRunLive` reports; one the server doesn't hold throws `NotFoundError`.
+- A `workflow.listRuns` page can hold no runs while `hasMore` is set: read on until it isn't.
 - `action.history(runId, opts)` (`OpCode.ActionHistory`, 0x310): a page of an action run's history, the same request and `RunHistoryPage` as a workflow's: its invoke, deliveries, failures and result. `extra` is the outcome its worker named on `action_settled`, and `"truncated"` on a delivery, retried failure or hand-back whose `detail` is only its first 256 bytes; empty otherwise.
 - `ActionRunStatus.outputTruncated` and `errorTruncated`: `output` and `errorMessage` are now their first 256 bytes, and these say whether more were cut. The whole result is the run's `action_settled` history event.
 - `WorkflowStatusResult.output` and `output_truncated`. An ended run's `input` is empty and its `output` its first 256 bytes; the whole output is the run's `workflow_output` history event. `decodeWorkflowStatusAnswer` refuses an answer with bytes left over.

@@ -19,6 +19,7 @@ import {
   ConflictError,
   NoNamespaceError,
   NotFoundError,
+  isRunLive,
   OpCode,
   OptionTag,
   OptionsBuilder,
@@ -314,6 +315,33 @@ describe.skipIf(!endpoint)("live", () => {
   describe("workflow runs", () => {
     const yaml = (name: string) =>
       `kind: Workflow\nname: ${name}\nversion: "1.0.0"\n\nstart:\n  run: "@actions/validate"\n  transitions:\n    success: flo.Completed\n    failure: flo.Failed\n`;
+
+    it("deletes a run only once it ends", async () => {
+      const { client } = await liveClient();
+      await client.workflow.create("rd-wf", yaml("rd-wf"));
+      const runId = await client.workflow.start("rd-wf", {});
+      expect(isRunLive(await client.workflow.runDelete(runId).catch((e: unknown) => e))).toBe(true);
+      await client.workflow.cancel(runId);
+      await client.workflow.runDelete(runId);
+      await expect(client.workflow.status(runId)).rejects.toBeInstanceOf(NotFoundError);
+      await expect(client.workflow.runDelete(runId)).rejects.toBeInstanceOf(NotFoundError);
+    });
+
+    it("deletes a run started with a client-chosen id on whichever shard its workflow is, and the id may start again", async () => {
+      const { client } = await liveClient();
+      for (const w of ["a", "b", "c", "d", "e", "f"]) {
+        const wf = `rdc-${w}`;
+        const id = `chosen-${w}`;
+        await client.workflow.create(wf, yaml(wf));
+        expect(await client.workflow.start(wf, {}, { runId: id })).toBe(id);
+        expect(isRunLive(await client.workflow.runDelete(id).catch((e: unknown) => e)), id).toBe(true);
+        await client.workflow.cancel(id);
+        await client.workflow.runDelete(id);
+        await expect(client.workflow.status(id)).rejects.toBeInstanceOf(NotFoundError);
+        await expect(client.workflow.runDelete(id)).rejects.toBeInstanceOf(NotFoundError);
+        expect(await client.workflow.start(wf, {}, { runId: id })).toBe(id);
+      }
+    });
 
     it("listRuns pages through every run, each once, newest first", async () => {
       const { client } = await liveClient();
@@ -1011,10 +1039,44 @@ describe.skipIf(!endpoint)("live", () => {
     const { task } = await client.worker.awaitTask("w1", ["tally"], { blockMs: 5000 });
     await client.worker.complete("w1", task!, new Uint8Array(0), { outcome: "counted" });
     const info = await client.action.info("tally");
-    expect(info).toMatchObject({ owner: "team-a", version: 1, timeoutMs: 60000n, maxAttempts: 4, ready: 2n, readyCapped: false, tooManyRuns: false, completed: 1n, latencyCount: 1n });
+    expect(info).toMatchObject({ owner: "team-a", version: 1, timeoutMs: 60000n, maxAttempts: 4, pending: 2n, running: 0n, completed: 1n, failed: 0n, latencyCount: 1n });
     expect(info.createdAtMs).toBeGreaterThan(0n);
     expect((await client.action.status(task!.runId)).outcome).toBe("counted");
     await expect(client.action.info("missing")).rejects.toBeInstanceOf(NotFoundError);
+  });
+
+  it("lists an action's runs newest first, each once, and deletes a run only once it ends", async () => {
+    const { client } = await liveClient();
+    await client.action.register("lrd", ActionType.User);
+    const ids: string[] = [];
+    for (let i = 0; i < 5; i++) ids.push((await client.action.invoke("lrd", encoder.encode(`${i}`))).runId);
+    const { task } = await client.worker.awaitTask("w-lrd", ["lrd"], { blockMs: 5000 });
+    await client.worker.complete("w-lrd", task!, new Uint8Array(0));
+    const done = task!.runId;
+
+    const got: { runId: string; status: string; createdAtMs: bigint; completedAtMs?: bigint }[] = [];
+    let after: { createdAtMs: bigint; runId: string } | null = null;
+    for (let pages = 0; ; pages++) {
+      expect(pages).toBeLessThan(10);
+      const page = await client.action.listRuns("lrd", { limit: 2, after });
+      expect(page.runs.length).toBeLessThanOrEqual(2);
+      got.push(...page.runs);
+      if (page.cursor === null) break;
+      after = page.cursor;
+    }
+    expect(got.map((r) => r.runId).sort()).toEqual([...ids].sort());
+    for (let i = 1; i < got.length; i++) expect(got[i]!.createdAtMs).toBeLessThanOrEqual(got[i - 1]!.createdAtMs);
+    for (const r of got) {
+      expect(r.status, r.runId).toBe(r.runId === done ? "completed" : "pending");
+      expect(r.completedAtMs !== undefined, r.runId).toBe(r.runId === done);
+    }
+
+    const live = ids.find((id) => id !== done)!;
+    expect(isRunLive(await client.action.runDelete(live).catch((e: unknown) => e))).toBe(true);
+    await client.action.runDelete(done);
+    await expect(client.action.status(done)).rejects.toBeInstanceOf(NotFoundError);
+    await expect(client.action.runDelete(done)).rejects.toBeInstanceOf(NotFoundError);
+    expect(await client.action.info("lrd")).toMatchObject({ pending: 4n, completed: 0n });
   });
 
   it("refuses a lease outside 5 s to 12 h, as the server says", async () => {

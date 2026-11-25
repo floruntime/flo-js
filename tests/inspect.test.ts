@@ -17,9 +17,12 @@ import {
   StatusCode,
   StreamOperations,
   WorkerOperations,
+  WorkflowOperations,
   createServerError,
+  isRunLive,
   isStaleReport,
 } from "@floruntime/core";
+import { isTableOp } from "../packages/core/src/kv_body.js";
 
 const enc = new TextEncoder();
 const text = (s: string) => Array.from(enc.encode(s));
@@ -41,24 +44,24 @@ function answering(data: number[] | Uint8Array, status: number = StatusCode.OK):
 }
 
 describe("action.info", () => {
-  const head = [...str16("payments"), ...le(3n, 4), ...le(30000n, 8), ...le(5n, 4), ...le(1700n, 8), ...le(12n, 8), 0, 0];
+  const head = [...str16("payments"), ...le(3n, 4), ...le(30000n, 8), ...le(5n, 4), ...le(1700n, 8)];
+  const counts = [12n, 2n, 40n, 1n, 0n].flatMap((v) => le(v, 8));
 
   it("sends the action as the key, and reads the counts and latencies", async () => {
-    const counts = [2n, 40n, 1n, 0n, 40n, 15n, 10n, 50n, 90n].flatMap((v) => [1, ...le(v, 8)]);
-    const { sender, sent } = answering([...head, ...counts]);
+    const latencies = [15n, 10n, 50n, 90n].flatMap((v) => [1, ...le(v, 8)]);
+    const { sender, sent } = answering([...head, ...counts, 1, ...le(40n, 8), ...latencies]);
     expect(await new ActionOperations(sender).info("charge")).toEqual({
       owner: "payments",
       version: 3,
       timeoutMs: 30000n,
       maxAttempts: 5,
       createdAtMs: 1700n,
-      ready: 12n,
-      readyCapped: false,
-      tooManyRuns: false,
+      pending: 12n,
       running: 2n,
       completed: 40n,
       failed: 1n,
       timedOut: 0n,
+      latencySampled: true,
       latencyCount: 40n,
       latencyAvgMs: 15n,
       latencyP50Ms: 10n,
@@ -68,11 +71,55 @@ describe("action.info", () => {
     expect(sent).toEqual([{ op: OpCode.ActionInfo, ns: "default", key: "charge", value: new Uint8Array(0), options: new Uint8Array(0) }]);
   });
 
-  it("leaves the counts out when the shard holds too many runs, and refuses a cut answer", async () => {
-    const busy = [...head.slice(0, -1), 1, ...Array(9).fill(0)];
-    const info = await new ActionOperations(answering(busy).sender).info("charge");
-    expect([info.tooManyRuns, info.running, info.latencyMaxMs]).toEqual([true, undefined, undefined]);
-    await expect(new ActionOperations(answering(busy.slice(0, -1)).sender).info("charge")).rejects.toBeInstanceOf(IncompleteResponseError);
+  it("leaves the latencies out when none completed, and refuses a cut answer", async () => {
+    const none = [...head, ...counts, 0, ...le(0n, 8), 0, 0, 0, 0];
+    const info = await new ActionOperations(answering(none).sender).info("charge");
+    expect([info.latencySampled, info.latencyCount, info.latencyAvgMs, info.latencyMaxMs]).toEqual([false, 0n, undefined, undefined]);
+    await expect(new ActionOperations(answering(none.slice(0, -1)).sender).info("charge")).rejects.toBeInstanceOf(IncompleteResponseError);
+  });
+});
+
+describe("action.listRuns and run deletes", () => {
+  const str8 = (s: string) => [enc.encode(s).length, ...text(s)];
+
+  it("sends the limit and cursor in its body and reads the runs, then the next cursor", async () => {
+    const runs = [...le(2n, 2), ...str8("r3"), 1, ...le(30n, 8), 1, ...le(31n, 8), 0, ...str8("r2"), 2, ...le(20n, 8), 1, ...le(21n, 8), 1, ...le(22n, 8)];
+    const { sender, sent } = answering([...runs, 1, ...le(20n, 8), ...str8("r2")]);
+    expect(await new ActionOperations(sender).listRuns("charge", { limit: 2, after: { createdAtMs: 9n, runId: "r1" } })).toEqual({
+      runs: [
+        { runId: "r3", status: "running", createdAtMs: 30n, startedAtMs: 31n },
+        { runId: "r2", status: "completed", createdAtMs: 20n, startedAtMs: 21n, completedAtMs: 22n },
+      ],
+      cursor: { createdAtMs: 20n, runId: "r2" },
+    });
+    expect(sent[0]!.op).toBe(0x304);
+    expect(sent[0]!.key).toBe("charge");
+    expect(Array.from(sent[0]!.value)).toEqual([1, ...le(2n, 4), 1, ...le(9n, 8), ...str8("r1")]);
+  });
+
+  it("sends nothing given absent, reads a page of no runs with more as a page, and refuses what doesn't fit", async () => {
+    const { sender, sent } = answering([0, 0, 1, ...le(5n, 8), ...str8("x")]);
+    expect(await new ActionOperations(sender).listRuns("charge")).toEqual({ runs: [], cursor: { createdAtMs: 5n, runId: "x" } });
+    expect(Array.from(sent[0]!.value)).toEqual([0, 0]);
+    for (const limit of [0, 1025, 1.5]) await expect(new ActionOperations(sender).listRuns("charge", { limit })).rejects.toThrow();
+    await expect(new ActionOperations(sender).listRuns("charge", { after: { createdAtMs: 0n, runId: "" } })).rejects.toThrow();
+    await expect(new ActionOperations(answering([1, 0, 1, 114, 6, ...le(0n, 8), 0, 0, 0]).sender).listRuns("charge")).rejects.toBeInstanceOf(IncompleteResponseError);
+    await expect(new ActionOperations(answering([0, 0, 1]).sender).listRuns("charge")).rejects.toBeInstanceOf(IncompleteResponseError);
+  });
+
+  it("deletes a run keyed by its id, and reports a live run's refusal", async () => {
+    const { sender, sent } = answering([]);
+    await new ActionOperations(sender).runDelete("act-1");
+    await new WorkflowOperations(sender).runDelete("wfr-1");
+    expect(sent.map((s) => [s.op, s.key, s.value.length])).toEqual([
+      [0x311, "act-1", 0],
+      [0x34b, "wfr-1", 0],
+    ]);
+    const live = [Reason.RunLive, 0, Ran.No, ...text("bad request: the run hasn't ended")];
+    const err = await new ActionOperations(answering(live, StatusCode.BadRequest).sender).runDelete("act-1").catch((e) => e);
+    expect(isRunLive(err)).toBe(true);
+    expect(Reason.RunLive).toBe(39);
+    for (const op of [OpCode.ActionListRuns, OpCode.ActionRunDelete, OpCode.WorkflowRunDelete]) expect(isTableOp(op)).toBe(true);
   });
 });
 
