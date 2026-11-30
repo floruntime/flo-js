@@ -1585,9 +1585,9 @@ export interface ActionInfo {
   failed: bigint;
   /** Runs whose last attempt timed out. */
   timedOut: bigint;
-  /** The latencies are of the newest completed runs only, not every one. */
+  /** Older runs weren't read: the latencies are from the newest 10,000 runs. */
   latencySampled: boolean;
-  /** Completed runs measured; the latencies are absent when none. */
+  /** Worker-completed runs measured among the newest 10,000; the latencies are absent while it is 0. */
   latencyCount: bigint;
   latencyAvgMs?: bigint;
   latencyP50Ms?: bigint;
