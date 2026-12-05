@@ -6,6 +6,8 @@ import { createServerError, IncompleteResponseError } from "./errors.js";
 import {
   AnswerReader,
   decodeActionInfoAnswer,
+  decodeActionListRunsAnswer,
+  encodeActionListRunsBody,
   decodeActionStatusAnswer,
   decodeAwaitAnswer,
   decodeRunHistoryAnswer,
@@ -30,6 +32,8 @@ import {
   type ActionListEntry,
   type ActionListOptions,
   type ActionListResult,
+  type ActionListRunsOptions,
+  type ActionRunListResult,
   type ActionRegisterOptions,
   type ActionRunStatus,
   type ActionStatusOptions,
@@ -37,6 +41,7 @@ import {
   OpCode,
   type RawResponse,
   type RunHistoryOptions,
+  type RunDeleteOptions,
   type RunHistoryPage,
   StatusCode,
   type TaskDelivery,
@@ -204,6 +209,35 @@ export class ActionOperations {
       throw createServerError(resp.status, resp.data);
     }
     return decodeActionInfoAnswer(resp.data);
+  }
+
+  /**
+   * A page of an action's runs, newest first. Pass the page's `cursor` as
+   * the next call's `after`; a page can hold fewer than `limit`, even none,
+   * while more follow.
+   */
+  async listRuns(name: string, opts?: ActionListRunsOptions): Promise<ActionRunListResult> {
+    const namespace = this.sender.getNamespace(opts?.namespace);
+    const resp = await this.sender.sendRequest(OpCode.ActionListRuns, namespace, textEncoder.encode(name), encodeActionListRunsBody(opts), new Uint8Array(0));
+    if (resp.status !== StatusCode.OK) {
+      throw createServerError(resp.status, resp.data);
+    }
+    return decodeActionListRunsAnswer(resp.data);
+  }
+
+  /**
+   * Delete an ended run and its history; its id may then name a new run. A
+   * run that hasn't ended throws a BadRequestError that `isRunLive` reports.
+   * A run the server doesn't hold, a delete resent after it applied
+   * included, throws NotFoundError.
+   */
+  async runDelete(runId: string, opts?: RunDeleteOptions): Promise<void> {
+    const namespace = this.sender.getNamespace(opts?.namespace);
+    const resp = await this.sender.sendRequest(OpCode.ActionRunDelete, namespace, textEncoder.encode(runId), new Uint8Array(0), new Uint8Array(0));
+    if (resp.status !== StatusCode.OK) {
+      throw createServerError(resp.status, resp.data);
+    }
+    decodeEmptyAnswer(resp.data);
   }
 
   /**

@@ -257,7 +257,9 @@ Actions are registered tasks that can be invoked and executed by workers.
 | `status` | `status(runId, opts?) → Promise<ActionRunStatus>` | A run's status; `held` says why a run past its lease hasn't ended yet (its end waits for room on the calling workflow's shard). `output` and `errorMessage` are their first 256 bytes, `outputTruncated` and `errorTruncated` saying whether more were cut |
 | `history` | `history(runId, opts?) → Promise<RunHistoryPage>` | A page of a run's history: its invoke, deliveries, failures and result; the whole result is the `action_settled` event's `detail` |
 | `list` | `list(opts?) → Promise<ActionListResult>` | A page of actions, each with its version, owner, lease, attempts and creation time |
-| `info` | `info(name, opts?) → Promise<ActionInfo>` | An action's definition, its runs by status and completed runs' latencies; `NotFoundError` if it isn't registered |
+| `info` | `info(name, opts?) → Promise<ActionInfo>` | An action's definition, its runs by status (`pending`, `running`, `completed`, `failed`, `timedOut`) and its completed runs' latencies (`latencyCount` of them, absent when none; `latencySampled` says they are of the newest only); `NotFoundError` if it isn't registered |
+| `listRuns` | `listRuns(name, { limit?, after? }?) → Promise<ActionRunListResult>` | A page of the action's runs, newest first (`runId`, `status`, `createdAtMs`, `startedAtMs`, `completedAtMs`), `limit` 1 to 1024 (100 when omitted); pass the page's `cursor` as the next `after`, until it is null. A page can hold none while more follow |
+| `runDelete` | `runDelete(runId, opts?) → Promise<void>` | Delete an ended run and its history; its id may then name a new run. A run that hasn't ended throws `BadRequestError` (`isRunLive(err)`); one the server doesn't hold, a resent delete included, `NotFoundError` |
 | `delete` | `delete(name, opts?) → Promise<void>` | Delete an action |
 
 An action name is at most 256 bytes; a longer one is refused `BadRequestError`.
@@ -387,6 +389,13 @@ whose name is longer than an action may have fails.
 `output` is its first 256 bytes, `output_truncated` saying whether more were
 cut; both are whole in its history, the output as the `workflow_output`
 event's `detail`.
+
+Run history is kept until it is deleted. `workflow.runDelete(runId)` deletes
+an ended run and its history, and its id and idempotency key may then start
+a new run; a run that hasn't ended throws `BadRequestError`
+(`isRunLive(err)`): cancel it first. A run the server doesn't hold, a delete
+resent after it applied included, throws `NotFoundError`. A `listRuns` page
+can hold no runs while `hasMore` is set: read on until it isn't.
 
 `workflow.history(runId, opts?)` and `action.history(runId, opts?)` read one
 page of a run's history (`RunHistoryPage`), in order: `events`, `hasMore`,

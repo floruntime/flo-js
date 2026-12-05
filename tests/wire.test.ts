@@ -137,7 +137,7 @@ describe("Wire Protocol", () => {
 
       // Version, then the pinned table hash at 24-31
       expect(request[22]).toBe(VERSION);
-      expect(view.getBigUint64(24, true)).toBe(0xaaef4dfa38d45632n);
+      expect(view.getBigUint64(24, true)).toBe(0x3d5d24f04b93fe12n);
     });
 
     it("should include namespace in payload", () => {

@@ -8,7 +8,7 @@
  */
 
 import { createServerError, FloError, IncompleteResponseError } from "./errors.js";
-import { AnswerReader, decodeRunHistoryAnswer, encodeRunHistoryBody } from "./kv_body.js";
+import { AnswerReader, decodeEmptyAnswer, decodeRunHistoryAnswer, encodeRunHistoryBody } from "./kv_body.js";
 import {
   OpCode,
   type RawResponse,
@@ -261,7 +261,8 @@ export class WorkflowOperations {
   /**
    * One page of workflow runs, newest first: one workflow's, or every
    * workflow's when `workflowName` is omitted. Pass the page's `cursor` to
-   * get the next; stop when `hasMore` is false, not on a short page.
+   * get the next; stop when `hasMore` is false, not on a short or empty
+   * page.
    *
    * @param opts - Options (namespace, workflowName, status, cursor, search, limit)
    */
@@ -333,6 +334,21 @@ export class WorkflowOperations {
     if (resp.status !== StatusCode.OK) {
       throw createServerError(resp.status, resp.data);
     }
+  }
+
+  /**
+   * Delete an ended run and its history; its id and idempotency key may
+   * then start a new run. A run that hasn't ended throws a BadRequestError
+   * that `isRunLive` reports: cancel it first. A run the server doesn't
+   * hold, a delete resent after it applied included, throws NotFoundError.
+   */
+  async runDelete(runId: string, opts?: WorkflowCancelOptions): Promise<void> {
+    const namespace = this.sender.getNamespace(opts?.namespace);
+    const resp = await this.sender.sendRequest(OpCode.WorkflowRunDelete, namespace, textEncoder.encode(runId), new Uint8Array(0), new Uint8Array(0));
+    if (resp.status !== StatusCode.OK) {
+      throw createServerError(resp.status, resp.data);
+    }
+    decodeEmptyAnswer(resp.data);
   }
 
   /**

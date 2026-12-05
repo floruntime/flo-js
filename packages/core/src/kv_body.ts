@@ -33,6 +33,9 @@ import {
   type WorkerStatus,
   type WorkerType,
   type ActionInfo,
+  type ActionRunCursor,
+  type ActionRunEntry,
+  type ActionRunListResult,
   type PeekedMessage,
   type PeekResult,
   type StreamGroupInfo,
@@ -110,7 +113,10 @@ const TABLE_OPS: ReadonlySet<OpCode> = new Set([
   OpCode.ActionTouch,
   OpCode.ActionInfo,
   OpCode.ActionHistory,
+  OpCode.ActionListRuns,
+  OpCode.ActionRunDelete,
   OpCode.WorkflowHistory,
+  OpCode.WorkflowRunDelete,
   OpCode.WorkerList,
   OpCode.WorkerInfo,
   OpCode.QueuePeek,
@@ -917,21 +923,82 @@ export function decodeActionInfoAnswer(data: Uint8Array): ActionInfo {
     timeoutMs: r.u64(),
     maxAttempts: r.u32(),
     createdAtMs: r.i64(),
-    ready: r.u64(),
-    readyCapped: r.bool(),
-    tooManyRuns: r.bool(),
+    pending: r.u64(),
+    running: r.u64(),
+    completed: r.u64(),
+    failed: r.u64(),
+    timedOut: r.u64(),
+    latencySampled: r.bool(),
+    latencyCount: r.u64(),
   };
-  info.running = opt();
-  info.completed = opt();
-  info.failed = opt();
-  info.timedOut = opt();
-  info.latencyCount = opt();
   info.latencyAvgMs = opt();
   info.latencyP50Ms = opt();
   info.latencyP95Ms = opt();
   info.latencyMaxMs = opt();
   r.end();
   return info;
+}
+
+/** The most runs one action.listRuns page holds. */
+export const MAX_ACTION_LIST_RUNS_LIMIT = 1024;
+/** The longest action run id a list page or cursor holds. */
+const MAX_ACTION_RUN_ID = 42;
+
+/**
+ * action.list_runs' request: limit (absent for the server's 100, else 1 to
+ * 1024), then after: [present][created_at_ms:i64][run: u8 length].
+ */
+export function encodeActionListRunsBody(opts?: { limit?: number; after?: ActionRunCursor | null }): Uint8Array {
+  const w = new BodyWriter();
+  if (opts?.limit === undefined) w.u8(0);
+  else {
+    checkLimit("limit", opts.limit, MAX_ACTION_LIST_RUNS_LIMIT);
+    w.u8(1);
+    w.u32(opts.limit);
+  }
+  const after = opts?.after ?? null;
+  if (after === null) w.u8(0);
+  else {
+    const id = textEncoder.encode(after.runId);
+    if (id.length < 1 || id.length > MAX_ACTION_RUN_ID) throw new FloError(`flo: a cursor's run id is 1 to ${MAX_ACTION_RUN_ID} bytes, got ${id.length}`);
+    if (after.createdAtMs < I64_MIN || after.createdAtMs > I64_MAX) throw new FloError(`flo: a cursor's createdAtMs must fit an i64, got ${after.createdAtMs}`);
+    w.u8(1);
+    w.i64(after.createdAtMs);
+    w.bytes8(id);
+  }
+  return w.build();
+}
+
+function readActionRunCursor(r: AnswerReader): ActionRunCursor | null {
+  if (!r.present()) return null;
+  const createdAtMs = r.i64();
+  const runId = r.string8();
+  if (runId.length === 0) throw new IncompleteResponseError("action runs answer: a cursor with no run id");
+  return { createdAtMs, runId };
+}
+
+/**
+ * action.list_runs' answer: [count:u16]([run: u8 length][status:u8]
+ * [created_at_ms:i64][started_at_ms?:i64][completed_at_ms?:i64])*[cursor?].
+ */
+export function decodeActionListRunsAnswer(data: Uint8Array): ActionRunListResult {
+  const r = new AnswerReader(data);
+  const n = r.u16();
+  if (n > MAX_ACTION_LIST_RUNS_LIMIT) throw new IncompleteResponseError(`action runs answer lists ${n} runs`);
+  const runs: ActionRunEntry[] = [];
+  for (let i = 0; i < n; i++) {
+    const runId = r.string8();
+    const code = r.u8();
+    const status = RUN_STATUSES[code];
+    if (status === undefined) throw new IncompleteResponseError(`action run status ${code} is not one this client knows`);
+    const createdAtMs = r.i64();
+    const startedAtMs = r.present() ? r.i64() : undefined;
+    const completedAtMs = r.present() ? r.i64() : undefined;
+    runs.push({ runId, status, createdAtMs, ...(startedAtMs !== undefined && { startedAtMs }), ...(completedAtMs !== undefined && { completedAtMs }) });
+  }
+  const cursor = readActionRunCursor(r);
+  r.end();
+  return { runs, cursor };
 }
 
 // ── Queue and stream reads on the leader ────────────────────────────────

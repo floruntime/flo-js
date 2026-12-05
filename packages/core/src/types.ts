@@ -14,7 +14,7 @@ export const VERSION = 0x03;
  * tests run against the flo commit in .github/flo-ref.env: change both in
  * one commit.
  */
-export const TABLE_HASH = 0xaaef4dfa38d45632n;
+export const TABLE_HASH = 0x3d5d24f04b93fe12n;
 
 /**
  * Why the server refused a request. Mirrors the server's list. A code this
@@ -102,6 +102,11 @@ export enum Reason {
    * message names the repair's entry and the message's seq.
    */
   SkippedByRepair = 38,
+  /**
+   * Status bad request: a run delete named a run that hasn't ended. Delete
+   * an action run once it ends; cancel a workflow run first.
+   */
+  RunLive = 39,
 }
 
 /** Whether a refused request took effect: retry logic reads this, not the message. */
@@ -149,6 +154,7 @@ const REASON_NAMES: Record<Reason, string> = {
   [Reason.QueueFull]: "queue_full",
   [Reason.GroupHeldFull]: "group_held_full",
   [Reason.SkippedByRepair]: "skipped_by_repair",
+  [Reason.RunLive]: "run_live",
 };
 
 /** The server's name for a reason, as it appears in messages; `unknown_reason_<n>` for one this SDK doesn't know. */
@@ -302,6 +308,7 @@ export const OpCode = {
   ActionDeliver: 0x30e,
   ActionInfo: 0x30f,
   ActionHistory: 0x310,
+  ActionRunDelete: 0x311,
 
   // ── Workers (0x320 – 0x33F) ──
   WorkerRegister: 0x320,
@@ -323,6 +330,7 @@ export const OpCode = {
   WorkflowDisable: 0x348,
   WorkflowEnable: 0x349,
   WorkflowListDefinitions: 0x34a,
+  WorkflowRunDelete: 0x34b,
 
   // ── Processing (0x360 – 0x37F) ──
   ProcessingSubmit: 0x360,
@@ -1556,9 +1564,8 @@ export interface ActionInfoOptions {
 }
 
 /**
- * An action's definition, its runs by status and how long completed runs
- * took. The counts other than `ready`, and the latencies, are absent when
- * `tooManyRuns` is set.
+ * An action's definition, its runs by status and how long its newest
+ * completed runs took.
  */
 export interface ActionInfo {
   owner: string;
@@ -1569,24 +1576,65 @@ export interface ActionInfo {
   maxAttempts: number;
   /** When it was first registered, in ms since the Unix epoch. */
   createdAtMs: bigint;
-  /** Runs waiting for a worker, counted up to 100,000. */
-  ready: bigint;
-  /** More runs wait than were counted: `ready` is at least that. */
-  readyCapped: boolean;
-  /** The action's shard holds more than 10,000 of the namespace's runs, so the counts below are absent. */
-  tooManyRuns: boolean;
-  running?: bigint;
-  completed?: bigint;
+  /** Runs waiting for a worker. */
+  pending: bigint;
+  /** Runs a worker holds. */
+  running: bigint;
+  completed: bigint;
   /** Runs that failed for good. */
-  failed?: bigint;
+  failed: bigint;
   /** Runs whose last attempt timed out. */
-  timedOut?: bigint;
-  /** Completed runs measured. */
-  latencyCount?: bigint;
+  timedOut: bigint;
+  /** Older runs weren't read: the latencies are from the newest 10,000 runs. */
+  latencySampled: boolean;
+  /** Worker-completed runs measured among the newest 10,000; the latencies are absent while it is 0. */
+  latencyCount: bigint;
   latencyAvgMs?: bigint;
   latencyP50Ms?: bigint;
   latencyP95Ms?: bigint;
   latencyMaxMs?: bigint;
+}
+
+/** Where an action.listRuns page starts: the run the last page ended at. */
+export interface ActionRunCursor {
+  /** The run's invoke time, in ms since the Unix epoch. */
+  createdAtMs: bigint;
+  runId: string;
+}
+
+/** Options for an action's list of runs. */
+export interface ActionListRunsOptions {
+  namespace?: string;
+  /** Most runs on the page, 1 to 1024; absent is the server's 100. */
+  limit?: number;
+  /** The previous page's `cursor`; absent reads the first page. */
+  after?: ActionRunCursor | null;
+}
+
+/** One run in an action.listRuns page. */
+export interface ActionRunEntry {
+  runId: string;
+  status: ActionRunStatus["status"];
+  createdAtMs: bigint;
+  /** When a worker first took it; absent before that. */
+  startedAtMs?: bigint;
+  /** When it ended; absent while it runs. */
+  completedAtMs?: bigint;
+}
+
+/**
+ * A page of an action's runs, newest first. It can hold fewer than the
+ * limit, even none, while `cursor` is set: read on until it is null.
+ */
+export interface ActionRunListResult {
+  runs: ActionRunEntry[];
+  /** Where the next page starts; null on the last page. */
+  cursor: ActionRunCursor | null;
+}
+
+/** Options for deleting a run. */
+export interface RunDeleteOptions {
+  namespace?: string;
 }
 
 // ============================================================================

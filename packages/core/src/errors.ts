@@ -495,6 +495,15 @@ export function isQueueFull(err: unknown): err is OverloadedError {
 }
 
 /**
+ * Check if an error is a run delete refused because the run hasn't ended
+ * (bad request, reason RunLive): delete an action run once it ends, cancel
+ * a workflow run first.
+ */
+export function isRunLive(err: unknown): err is BadRequestError {
+  return err instanceof ServerError && err.status === StatusCode.BadRequest && err.reason === Reason.RunLive;
+}
+
+/**
  * Check if an error is an UnavailableError.
  */
 export function isUnavailable(err: unknown): err is UnavailableError {
