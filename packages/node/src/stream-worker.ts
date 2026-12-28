@@ -64,6 +64,7 @@ import {
   sendDrainNotice,
   sendResult,
 } from "./reconnect.js";
+import { notForThisKey } from "./api-key.js";
 import crypto from "crypto";
 import os from "os";
 
@@ -272,6 +273,16 @@ export interface StreamWorkerConfig {
   retry?: Partial<RetryPolicy>;
 
   /**
+   * The key the client it creates for an endpoint presents (default: `FLO_API_KEY`, if set).
+   * See `ClientOptions.apiKey`. A worker given a client
+   * uses that client's.
+   */
+  apiKey?: string;
+
+  /** Whether that key may leave this machine; see `ClientOptions.trustedNetwork`. */
+  trustedNetwork?: boolean;
+
+  /**
    * Logger for worker messages.
    * - `true`: use console logger
    * - `false` or omitted: silent (no logging)
@@ -383,7 +394,7 @@ export class StreamContext {
  */
 export class StreamWorker {
   private readonly config: Required<
-    Omit<StreamWorkerConfig, "logger" | "ackTimeoutMs" | "maxDeliver">
+    Omit<StreamWorkerConfig, "logger" | "apiKey" | "trustedNetwork" | "ackTimeoutMs" | "maxDeliver">
   > & Pick<StreamWorkerConfig, "ackTimeoutMs" | "maxDeliver">;
   private readonly logger: Logger;
   private readonly client: FloClient;
@@ -462,7 +473,12 @@ export class StreamWorker {
     this.handler = handler;
 
     if (typeof clientOrEndpoint === "string") {
-      this.client = new FloClient(clientOrEndpoint, { namespace: "default", retry: this.config.retry });
+      this.client = new FloClient(clientOrEndpoint, {
+        namespace: "default",
+        retry: this.config.retry,
+        apiKey: config.apiKey,
+        trustedNetwork: config.trustedNetwork,
+      });
       this.ownedClient = true;
     } else {
       this.client = clientOrEndpoint;
@@ -488,7 +504,8 @@ export class StreamWorker {
    * logged and backed off. A read refused not found (the stream isn't
    * there) ends the run, and start() rejects with that NotFoundError: a
    * worker that may start before its stream exists catches it and starts
-   * again.
+   * again. So does one refused for the key (UnauthorizedError), its role
+   * (ForbiddenError) or its namespace (NoNamespaceError).
    */
   async start(): Promise<void> {
     const run = this.runOnce();
@@ -739,7 +756,7 @@ export class StreamWorker {
           if (this.leaving()) break;
           await this.recover(err, connection);
           unproven = true;
-        } else if (isOutcomePending(err) || isNotFound(err)) {
+        } else if (isOutcomePending(err) || isNotFound(err) || notForThisKey(err)) {
           // A read of a stream that isn't there fails the run rather than
           // ending it quietly, which would look like a stream with no more
           // records, or retrying unseen.

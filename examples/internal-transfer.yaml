@@ -26,19 +26,18 @@ idempotency: required
 
 trigger:
   stream: txn.internal
-  mode: shared
   batch_size: 1
 
 search_attributes:
   - name: transaction_id
     type: string
-    from: input.id
+    from: $.input.id
   - name: business_id
     type: string
-    from: input.business_id
+    from: $.input.business_id
   - name: transaction_type
     type: string
-    from: input.type
+    from: $.input.type
 
 start:
   run: "@actions/transfer-ledger"

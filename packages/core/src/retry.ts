@@ -8,7 +8,8 @@ import { Ran, type RawResponse, Reason, StatusCode } from "./types.js";
 /**
  * How often a request the server refused without running it is sent again.
  * Only a refusal whose status is overloaded or unavailable and whose `ran`
- * is `Ran.No` is retried: the server says it never ran, so resending is safe
+ * is `Ran.No` is retried, and a limit with reason StartRate or
+ * StartsBusy, which pass in moments: the server says it never ran, so resending is safe
  * for any operation, writes included. Unavailable with reason ShardHalted
  * is not retried (an operator has to repair the shard), nor is overloaded
  * with reason GroupHeldFull (the group, or the shard, is at its caps, and
@@ -18,7 +19,12 @@ import { Ran, type RawResponse, Reason, StatusCode } from "./types.js";
  * request with a new id; the server routes it afresh.
  */
 export interface RetryPolicy {
-  /** Tries in all, the first included; 1 (or less) turns retrying off. */
+  /**
+   * Tries in all, the first included; 1 (or less) turns retrying off.
+   * Reasons StartRate, StartsBusy and KeysBehind pass in moments: they are
+   * retried for 5 seconds, or the client's `timeoutMs` if shorter, whatever
+   * the number of tries.
+   */
   maxAttempts: number;
   /**
    * Ceiling of the first wait; each later ceiling doubles, up to
@@ -28,7 +34,7 @@ export interface RetryPolicy {
   maxBackoffMs: number;
 }
 
-/** Waits at most about 350 ms in all before returning the refusal. */
+/** Waits at most about 350 ms in all before returning the refusal, save one that passes in moments (`maxAttempts`). */
 export const DEFAULT_RETRY_POLICY: Readonly<RetryPolicy> = Object.freeze({
   maxAttempts: 4,
   initialBackoffMs: 50,
@@ -68,7 +74,7 @@ function finiteOr(v: number | undefined, unset: number, bad: number): number {
  * not retried.
  */
 export function refusedUnrun(resp: RawResponse): boolean {
-  if (resp.status !== StatusCode.Overloaded && resp.status !== StatusCode.Unavailable) {
+  if (resp.status !== StatusCode.Overloaded && resp.status !== StatusCode.Unavailable && resp.status !== StatusCode.Limit) {
     return false;
   }
   return isRefusedUnrun(createServerError(resp.status, resp.data));
@@ -79,9 +85,13 @@ export function refusedUnrun(resp: RawResponse): boolean {
  * again later. A halted shard (reason ShardHalted) isn't: it takes no
  * writes until an operator repairs it. Nor is a full group (reason
  * GroupHeldFull): it stays full until records are acked, nacked, trimmed
- * or deleted.
+ * or deleted. Of the limits, only the two on starting runs pass by
+ * themselves.
  */
 export function isRefusedUnrun(err: unknown): boolean {
+  if (err instanceof ServerError && err.status === StatusCode.Limit) {
+    return err.ran === Ran.No && (err.reason === Reason.StartRate || err.reason === Reason.StartsBusy);
+  }
   return (
     err instanceof ServerError &&
     (err.status === StatusCode.Overloaded || err.status === StatusCode.Unavailable) &&

@@ -15,6 +15,7 @@ import {
   TimeoutError,
   BadRequestError,
   FloError,
+  LimitError,
   Ran,
   Reason,
   InvalidChecksumError,
@@ -312,6 +313,32 @@ describe("TcpTransport framing and failures", () => {
       const err = (r as PromiseRejectedResult).reason;
       expect(err).toBeInstanceOf(BadRequestError);
       expect(String(err.message)).toContain("Invalid request");
+    }
+  });
+
+  it("tells the next request why the server closed the connection, if none waited, until it connects again", async () => {
+    let first = true;
+    const server = net.createServer((sock) => {
+      sock.on("error", () => {});
+      if (first) sock.end(response(0n, refusal("too many connections from your address", Reason.ConnectionsPerAddress), 15));
+      else sock.on("data", () => sock.write(response(3n)));
+      first = false;
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const t = new TcpTransport(`127.0.0.1:${(server.address() as net.AddressInfo).port}`, { timeoutMs: 1000 });
+    try {
+      await t.connect();
+      await vi.waitFor(() => expect(t.isConnected()).toBe(false));
+      for (const id of [1n, 2n]) {
+        const err = await t.sendAndReceive(getRequest(id)).catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(LimitError);
+        expect(err).toMatchObject({ reason: Reason.ConnectionsPerAddress });
+      }
+      await t.connect();
+      expect(idOf(await t.sendAndReceive(getRequest(3n)))).toBe(3n);
+    } finally {
+      await t.close();
+      server.close();
     }
   });
 

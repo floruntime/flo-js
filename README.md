@@ -37,7 +37,7 @@ const decoder = new TextDecoder();
 
 await client.kv.put("greeting", encoder.encode("Hello, Flo!"));
 const value = await client.kv.get("greeting");
-console.log(decoder.decode(value!)); // "Hello, Flo!"
+console.log(decoder.decode(value!.value)); // "Hello, Flo!"
 
 // Queue operations
 const seq = await client.queue.enqueue(
@@ -63,8 +63,44 @@ interface ClientOptions {
   timeoutMs?: number;           // Connection and operation timeout in ms (default: 5000)
   logger?: boolean | Logger;    // true = console logging, false = silent, or custom Logger
   retry?: Partial<RetryPolicy>; // Retries of refused, not-run requests (see Retries)
+  apiKey?: string;              // Key to present (default: FLO_API_KEY; see Keys)
+  trustedNetwork?: boolean;     // The key may cross the network unencrypted (see Keys)
 }
 ```
+
+### Keys
+
+A server that asks for keys refuses a client without one. Make a key with
+`flo auth key create` on the server, and give it to the client:
+
+```typescript
+const client = new FloClient("localhost:9000", { apiKey });
+```
+
+Without `apiKey` the client uses `FLO_API_KEY`, if set. Text that isn't a key
+throws `InvalidApiKeyError` when the client is made. `ActionWorker`, and a
+`StreamWorker` given an endpoint, take the same two options.
+
+`connect()` waits until the server has judged the key. One it refuses throws
+`UnauthorizedError` at once. One it doesn't know yet is asked about for up to 5
+seconds, then throws `UnavailableError`: connecting again may work.
+
+The connection isn't encrypted, so the client sends a key only to a loopback
+address. To reach a server on another host, use a tunnel that ends on the
+client's machine. If only trusted hosts can reach the network between them, set
+`trustedNetwork: true` or `FLO_PLAINTEXT_CLIENTS=trusted-network`. Otherwise
+`connect()` throws `KeyOffLoopbackError`, and nothing is sent.
+
+A request refused for its key (`UnauthorizedError`), its role
+(`ForbiddenError`) or its namespace (`NoNamespaceError`) is never sent again,
+and a worker that gets one stops: `start()` rejects with the error.
+
+### Order of requests
+
+A request sees every write that the same connection sent before it to the same
+name on the same shard. No order is promised between different names, shards or
+connections: where it matters, wait for the first answer before sending the next
+request.
 
 ### KV Operations
 
@@ -672,10 +708,14 @@ try {
 | `ConflictError` | CAS version mismatch, or a condition that didn't hold. Reason `SkippedByRepair`: a repair skipped the log entry or message that carried the request, so it never runs on any node |
 | `StaleReportError` | A `ConflictError` (reason `StaleReport`) for an action complete, fail or touch whose delivery the run has moved on from; the message says how |
 | `BadRequestError` | Invalid request |
-| `UnauthorizedError` | Authentication failed |
+| `UnauthorizedError` | The server asks for a key and the client has none (reason `NoKey`), or its key doesn't work there (`BadKey`) |
+| `ForbiddenError` | The key's role on the namespace is too low for the request |
+| `NoNamespaceError` | The namespace doesn't exist, or the key has no role on it |
+| `InvalidApiKeyError` | `apiKey` or `FLO_API_KEY` isn't a Flo key |
+| `KeyOffLoopbackError` | The client has a key and the server isn't on this machine; nothing was sent |
 | `OverloadedError` | Server overloaded, and the client's retries ran out. `reason` `QueueFull`: the queue is at its caps (retried); `GroupHeldFull`: the group (dead records included) or the shard's queues and groups are at their caps (not retried) |
 | `UnavailableError` | No leader, or the shard isn't taking writes, and the client's retries ran out. With `reason === Reason.ShardHalted` the shard halted, and takes no writes until an operator repairs it; never retried |
-| `LimitError` | The server holds as much of something as it can keep: `reason` says which (today `MemoryBudget`: the node's memory budget is spent, so a register or create past it is refused), and the message names the node. Retrying won't clear it until something is deleted or the node gets more memory (it isn't permanent). Never run, never retried |
+| `LimitError` | The server holds as much of something as it can keep: `reason` says which, and the message says more. Retrying won't clear it until something is deleted or the operator raises the limit (it isn't permanent), so the client doesn't, save for `StartRate` and `StartsBusy`, which pass in moments. Never run |
 | `OutcomePendingError` | The write committed but hasn't applied: its shard halted at it or before it (`reason` ShardHalted, `ran` Unknown); the message says whether it applies when the shard resumes. Never retried |
 | `InternalError` | Internal server error |
 
@@ -694,6 +734,10 @@ straight back. Three are never retried: `unavailable` with reason
 use), `overloaded` with reason `group_held_full` (the group, or the shard, stays
 at its caps until records are acked, nacked, trimmed or deleted), and `outcome_pending` (the write is committed; resending it would
 write it twice, or halt the shard again).
+
+Three refusals pass in moments and are retried for up to 5 seconds, or
+`timeoutMs` if shorter, whatever `maxAttempts` is (1 still turns retrying off):
+`start_rate`, `starts_busy` and `keys_behind`.
 
 `unavailable` (not run) is routine: a stream read whose records are being
 read back from disk, or a leader not yet ready, is refused that way and
@@ -730,8 +774,11 @@ workflow's shard is full; that run is held meanwhile (`action.status` shows
 why in `held`), not handed out again, so the result must get through. After `stop()` or
 `drain()` it is tried for up to 2 s more, then dropped with an error.
 
-`limit` is never retried by the client either. For the workers, start()
-fails with the limit error; a limit hit while running is logged and backed
+`limit` isn't retried by the client either, save with reasons
+`start_rate` (a run started faster than the start rate allows) and
+`starts_busy` (a shard starting runs as fast as it may): those pass in moments,
+so they are retried like `overloaded`, and thrown if the last try gets them
+too. For the workers, start() fails with the limit error; a limit hit while running is logged and backed
 off. A registration or a `StreamWorker`'s group create refused at a limit
 makes `start()` reject with `LimitError` after that one request, and the
 caller decides. A poll refused at a limit is tried again from 1 s doubling

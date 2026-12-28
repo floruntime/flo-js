@@ -45,6 +45,12 @@ import { ActionWorker, FloClient, StreamWorker } from "@floruntime/node";
 
 const endpoint = process.env.FLO_ENDPOINT ?? "";
 const expiryEndpoint = process.env.FLO_EXPIRY_ENDPOINT ?? "";
+// The key both servers take, if they ask for one. Not FLO_API_KEY, which the
+// tests with a stand-in server would send too.
+const apiKey = process.env.FLO_LIVE_API_KEY || undefined;
+// Namespaces the server's operator made for this run, comma-separated: a client
+// with a key may make only 32 itself, fewer than there are tests.
+const namespaces = (process.env.FLO_LIVE_NAMESPACES ?? "").split(",").filter((n) => n !== "");
 const ci = process.env.CI === "1";
 if (ci && !endpoint) throw new Error("CI=1 but FLO_ENDPOINT is not set");
 if (ci && !expiryEndpoint) throw new Error("CI=1 but FLO_EXPIRY_ENDPOINT is not set");
@@ -59,9 +65,11 @@ afterEach(async () => {
 });
 
 /** A connected client in a namespace of its own, so tests on one server don't see each other's data. */
-async function liveClient(at = endpoint): Promise<{ client: FloClient; namespace: string }> {
-  const namespace = `live-${randomBytes(4).toString("hex")}`;
-  const client = new FloClient(at, { namespace, timeoutMs: 10000 });
+/** A name nobody has made a namespace of. */
+const newNamespace = () => `live-${randomBytes(4).toString("hex")}`;
+
+async function liveClient(at = endpoint, namespace = namespaces.shift() ?? newNamespace()): Promise<{ client: FloClient; namespace: string }> {
+  const client = new FloClient(at, { namespace, timeoutMs: 10000, apiKey });
   await client.connect();
   cleanups.push(() => client.close());
   return { client, namespace };
@@ -301,7 +309,7 @@ describe.skipIf(!endpoint)("live", () => {
   });
 
   it("refuses a read in a namespace that was never created as no_namespace", async () => {
-    const { client } = await liveClient();
+    const { client } = await liveClient(endpoint, newNamespace());
     for (const read of [() => client.kv.get("k"), () => client.kv.scan(""), () => client.stream.read("s")]) {
       const err = await read().catch((e: unknown) => e);
       expect(err).toBeInstanceOf(NoNamespaceError);
@@ -840,7 +848,7 @@ describe.skipIf(!endpoint)("live", () => {
     const stream = `close-${randomBytes(4).toString("hex")}`;
     for (const p of ["a", "b", "c"]) await client.stream.append(stream, encoder.encode(p), { namespace: "default" });
     let started = 0;
-    const w = new StreamWorker(endpoint, { stream, group: "g1", consumer: "w1", ackTimeoutMs: 30000, maxDeliver: 1, concurrency: 1, batchSize: 3, blockMs: 1000 }, async () => {
+    const w = new StreamWorker(endpoint, { apiKey, stream, group: "g1", consumer: "w1", ackTimeoutMs: 30000, maxDeliver: 1, concurrency: 1, batchSize: 3, blockMs: 1000 }, async () => {
       started++;
       await new Promise((r) => setTimeout(r, 300));
     });
@@ -912,7 +920,7 @@ describe.skipIf(!endpoint)("live", () => {
     const { client, namespace } = await liveClient();
     const logged: string[] = [];
     const logger = { debug: (m: string) => void logged.push(m), warn: () => {}, error: (m: string) => void logged.push(m) };
-    const worker = new ActionWorker({ endpoint, namespace, workerId: "live-echo", blockMs: 1000, logger });
+    const worker = new ActionWorker({ endpoint, apiKey, namespace, workerId: "live-echo", blockMs: 1000, logger });
     let input: string | undefined;
     worker.action("echo", async (ctx) => {
       input = decoder.decode(ctx.payload);
@@ -1174,7 +1182,7 @@ describe.skipIf(!endpoint)("live", () => {
     const { client, namespace } = await liveClient();
     const logged: string[] = [];
     const logger = { debug: (m: string) => void logged.push(m), warn: () => {}, error: (m: string) => void logged.push(m) };
-    const worker = new ActionWorker({ endpoint, namespace, blockMs: 500, logger, autoTouch: true });
+    const worker = new ActionWorker({ endpoint, apiKey, namespace, blockMs: 500, logger, autoTouch: true });
     let runs = 0;
     worker.action(
       "slow",
@@ -1205,7 +1213,7 @@ describe.skipIf(!endpoint)("live", () => {
   // then ends start() and deregisters the worker.
   it("finishes the running action once when the server drains the worker, then stops", async () => {
     const { client, namespace } = await liveClient();
-    const worker = new ActionWorker({ endpoint, namespace, workerId: "live-drain", blockMs: 1000, heartbeatIntervalMs: 200 });
+    const worker = new ActionWorker({ endpoint, apiKey, namespace, workerId: "live-drain", blockMs: 1000, heartbeatIntervalMs: 200 });
     let runs = 0;
     let running = false;
     worker.action("slow", async () => {
@@ -1234,7 +1242,7 @@ describe.skipIf(!endpoint)("live", () => {
 
   it("close() on an ActionWorker with an action running sends its complete before closing", async () => {
     const { client, namespace } = await liveClient();
-    const worker = new ActionWorker({ endpoint, namespace, blockMs: 1000 });
+    const worker = new ActionWorker({ endpoint, apiKey, namespace, blockMs: 1000 });
     let started = false;
     worker.action("slow", async () => {
       started = true;
@@ -1431,6 +1439,7 @@ describe.skipIf(!expiryEndpoint)("live, on a server that removes silent workers"
     const workerId = `exp-${randomBytes(4).toString("hex")}`;
     const worker = new ActionWorker({
       endpoint: expiryEndpoint,
+      apiKey,
       namespace,
       workerId,
       concurrency: 3,

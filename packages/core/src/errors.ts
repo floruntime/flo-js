@@ -236,7 +236,8 @@ export class StaleNotFoundError extends NotFoundError {
  * Error thrown when the namespace a request names doesn't exist: a read,
  * list or scan in a namespace that was never created (a write creates it).
  * Not a NotFoundError: that means a missing key, and a get must not read a
- * missing namespace as an absent key.
+ * missing namespace as an absent key. Also thrown for any request whose key
+ * has no role on the namespace. Never sent again.
  */
 export class NoNamespaceError extends ServerError {
   constructor(message?: string) {
@@ -281,12 +282,25 @@ export class StaleReportError extends ConflictError {
 }
 
 /**
- * Error thrown when authentication is required or failed.
+ * Error thrown for a request refused for its key: the server asks for one
+ * and the client has none (reason NoKey), or its key doesn't work there
+ * (reason BadKey). Never sent again.
  */
 export class UnauthorizedError extends ServerError {
   constructor(message?: string) {
     super(StatusCode.Unauthorized, message);
     this.name = "UnauthorizedError";
+  }
+}
+
+/**
+ * Error thrown when the key's role on the namespace is too low for the
+ * request (reason RoleTooLow). Never sent again.
+ */
+export class ForbiddenError extends ServerError {
+  constructor(message?: string) {
+    super(StatusCode.Forbidden, message);
+    this.name = "ForbiddenError";
   }
 }
 
@@ -335,10 +349,11 @@ export class OutcomePendingError extends ServerError {
 
 /**
  * Error thrown when the server holds as much of something as it can keep:
- * `reason` says which (today MemoryBudget, the node's memory budget spent)
- * and the message names the node. It never ran. Retrying won't clear it
- * until something is deleted or the node gets more memory; the client never
- * retries it. It doesn't mean permanent.
+ * `reason` says which, and the message says more. It never ran. Retrying
+ * won't clear it until something is deleted or the operator raises the
+ * limit, so the client doesn't, save for reasons StartRate and StartsBusy:
+ * those pass in moments, and are thrown once the client's retries ran out. It doesn't mean
+ * permanent.
  */
 export class LimitError extends ServerError {
   constructor(message?: string) {
@@ -413,6 +428,8 @@ function serverErrorFor(status: StatusCode, message: string): ServerError {
       return new ConflictError(message);
     case StatusCode.Unauthorized:
       return new UnauthorizedError(message);
+    case StatusCode.Forbidden:
+      return new ForbiddenError(message);
     case StatusCode.Overloaded:
       return new OverloadedError(message);
     case StatusCode.Unavailable:
@@ -468,6 +485,13 @@ export function isBadRequest(err: unknown): err is BadRequestError {
  */
 export function isUnauthorized(err: unknown): err is UnauthorizedError {
   return err instanceof ServerError && err.status === StatusCode.Unauthorized;
+}
+
+/**
+ * Check if an error is a ForbiddenError.
+ */
+export function isForbidden(err: unknown): err is ForbiddenError {
+  return err instanceof ServerError && err.status === StatusCode.Forbidden;
 }
 
 /**

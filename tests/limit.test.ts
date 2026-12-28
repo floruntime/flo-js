@@ -20,6 +20,7 @@ import {
 } from "@floruntime/core";
 import { ActionWorker, FloClient, StreamWorker } from "@floruntime/node";
 import { fakeServer, quiet, refusal, sleep, until } from "./fake_worker_server.js";
+import { passing } from "../packages/node/src/passing.js";
 
 let close: (() => void) | undefined;
 afterEach(() => close?.());
@@ -184,5 +185,40 @@ describe("a transaction key that routes elsewhere", () => {
     } finally {
       await client.close();
     }
+  });
+});
+
+describe("the limits on starting runs", () => {
+  const getOf = async (refused: number, reason: Reason) => {
+    let n = 0;
+    const srv = await fakeServer((op) => (op === OpCode.ActionRegister && n++ < refused ? refusal(StatusCode.Limit, reason, "at a limit") : undefined));
+    close = srv.close;
+    const client = new FloClient(srv.endpoint, { retry: { maxAttempts: 4, initialBackoffMs: 1, maxBackoffMs: 2 } });
+    await client.connect();
+    try {
+      const err = await client.action.register("a").then(() => null, (e: unknown) => e);
+      return { err, sent: srv.ops().filter((o) => o === OpCode.ActionRegister).length };
+    } finally {
+      await client.close();
+    }
+  };
+
+  // Far more tries than maxAttempts: these are retried by time.
+  it.each([Reason.StartRate, Reason.StartsBusy])("are retried until they pass (%i)", async (reason) => {
+    expect(await getOf(20, reason)).toEqual({ err: null, sent: 21 });
+  });
+
+  it.each([Reason.StartRate, Reason.StartsBusy])("are thrown with their reason if they don't pass in time (%i)", async (reason) => {
+    passing.withinMs = 100;
+    const began = performance.now();
+    const { err } = await getOf(Infinity, reason);
+    passing.withinMs = 5000;
+    expect(performance.now() - began).toBeGreaterThan(90);
+    expect(err).toBeInstanceOf(LimitError);
+    expect(err).toMatchObject({ reason, ran: Ran.No });
+  }, 5000);
+
+  it("are the only ones that are", async () => {
+    for (const reason of [Reason.HistoryQuota, Reason.MemoryShare]) expect((await getOf(100, reason)).sent).toBe(1);
   });
 });

@@ -6,7 +6,7 @@ import type { RetryPolicy } from "./retry.js";
 
 // Protocol constants
 export const MAGIC = 0x004f4c46; // "FLO\0" in little-endian
-export const VERSION = 0x03;
+export const VERSION = 0x04;
 /**
  * The hash of the op table this SDK was built for, written into every
  * request header. A server built from another table refuses the request,
@@ -14,7 +14,7 @@ export const VERSION = 0x03;
  * tests run against the flo commit in .github/flo-ref.env: change both in
  * one commit.
  */
-export const TABLE_HASH = 0x3d5d24f04b93fe12n;
+export const TABLE_HASH = 0xc84007e59c007f95n;
 
 /**
  * Why the server refused a request. Mirrors the server's list. A code this
@@ -107,6 +107,74 @@ export enum Reason {
    * an action run once it ends; cancel a workflow run first.
    */
   RunLive = 39,
+  /**
+   * Status limit: the namespace's run history on this shard is at its part
+   * of the quota, or this run's could pass it. Delete ended runs, or raise
+   * the quota.
+   */
+  HistoryQuota = 40,
+  /**
+   * Status limit: runs are being started faster than the namespace's start
+   * rate allows. The client sends the start again after a short wait, as it
+   * does for overloaded.
+   */
+  StartRate = 41,
+  /**
+   * Status limit: the namespace's runs are at its limit on this shard, or
+   * the shard's memory for runs is full. Delete runs to start more, or
+   * retry later.
+   */
+  MemoryShare = 42,
+  /**
+   * Status limit: this client's address already holds as many connections
+   * as one address may. The server says so on the new connection and closes
+   * it. Close some, or ask the operator to raise
+   * max_connections_per_address.
+   */
+  ConnectionsPerAddress = 43,
+  /**
+   * On keys and grants: what was asked for isn't known to be on the node's
+   * disk yet, so a crash now could undo it. Ask again before relying on it.
+   */
+  Unsaved = 44,
+  /**
+   * Status overloaded: a write sent earlier on this connection hasn't
+   * applied yet, so this request was not run. The client retries it; the
+   * write is answered on its own.
+   */
+  EarlierWrite = 45,
+  /**
+   * Status limit: the shard is starting runs as fast as it may, for all its
+   * namespaces together. The client sends the start again after a short
+   * wait, as it does for overloaded.
+   */
+  StartsBusy = 46,
+  /**
+   * Status unauthorized: the server asks for a key and this connection sent
+   * none.
+   */
+  NoKey = 47,
+  /**
+   * Status unauthorized: the key isn't one that works here. The operator can
+   * see why; the answer doesn't say.
+   */
+  BadKey = 48,
+  /**
+   * Status unavailable: the key is newer than what this shard has of the
+   * keys. The client retries it.
+   */
+  KeyNotVisible = 49,
+  /**
+   * Status unavailable: the shard can't judge keys until it has the newest
+   * list of them: it just started, or one was just revoked. The client
+   * retries it.
+   */
+  KeysBehind = 50,
+  /**
+   * Status forbidden: the key may act on the namespace, but its role there is
+   * too low for this.
+   */
+  RoleTooLow = 51,
 }
 
 /** Whether a refused request took effect: retry logic reads this, not the message. */
@@ -155,6 +223,18 @@ const REASON_NAMES: Record<Reason, string> = {
   [Reason.GroupHeldFull]: "group_held_full",
   [Reason.SkippedByRepair]: "skipped_by_repair",
   [Reason.RunLive]: "run_live",
+  [Reason.HistoryQuota]: "history_quota",
+  [Reason.StartRate]: "start_rate",
+  [Reason.MemoryShare]: "memory_share",
+  [Reason.ConnectionsPerAddress]: "connections_per_address",
+  [Reason.Unsaved]: "unsaved",
+  [Reason.EarlierWrite]: "earlier_write",
+  [Reason.StartsBusy]: "starts_busy",
+  [Reason.NoKey]: "no_key",
+  [Reason.BadKey]: "bad_key",
+  [Reason.KeyNotVisible]: "key_not_visible",
+  [Reason.KeysBehind]: "keys_behind",
+  [Reason.RoleTooLow]: "role_too_low",
 };
 
 /** The server's name for a reason, as it appears in messages; `unknown_reason_<n>` for one this SDK doesn't know. */
@@ -206,14 +286,31 @@ export enum Condition {
 export const OpCode = {
   // ── System (0x000 – 0x00F) ──
   Ping: 0x000,
+  /** What the server makes of the connection's key. */
+  SystemAuth: 0x005,
 
   // ── Namespace (0x010 – 0x02F) ──
   NamespaceCreate: 0x010,
   NamespaceDelete: 0x011,
   NamespaceList: 0x012,
   NamespaceInfo: 0x013,
+  NamespaceAlter: 0x014,
   /** Shard to shard only; the SDK never sends it. */
   NamespaceEnsure: 0x016,
+
+  // Keys and who holds them: served on the server's admin socket alone.
+  AuthPrincipalCreate: 0x050,
+  AuthPrincipalDisable: 0x051,
+  AuthPrincipalEnable: 0x052,
+  AuthPrincipalDelete: 0x053,
+  AuthKeyCreate: 0x054,
+  AuthKeyRevoke: 0x055,
+  AuthKeyDelete: 0x056,
+  AuthGrant: 0x057,
+  AuthUngrant: 0x058,
+  AuthList: 0x059,
+  AuthWouldDeny: 0x05a,
+  AuthDenyKey: 0x05b,
 
   // ── Cluster (0x030 – 0x04F) ──
   ClusterStatus: 0x030,
@@ -309,6 +406,7 @@ export const OpCode = {
   ActionInfo: 0x30f,
   ActionHistory: 0x310,
   ActionRunDelete: 0x311,
+  ActionRunsDelete: 0x312,
 
   // ── Workers (0x320 – 0x33F) ──
   WorkerRegister: 0x320,
@@ -331,6 +429,7 @@ export const OpCode = {
   WorkflowEnable: 0x349,
   WorkflowListDefinitions: 0x34a,
   WorkflowRunDelete: 0x34b,
+  WorkflowRunsDelete: 0x34c,
 
   // ── Processing (0x360 – 0x37F) ──
   ProcessingSubmit: 0x360,
@@ -363,6 +462,7 @@ export const StatusCode = {
   OutcomePending: 13, // Committed but not applied: its shard halted; never resent
   NoNamespace: 14, // The namespace the request names doesn't exist; NotFound is a missing key
   Limit: 15, // The node holds as much of something as the server is built to keep; never run, never retried
+  Forbidden: 16, // The key's role on the namespace is too low for the request
 } as const;
 
 export type StatusCode = (typeof StatusCode)[keyof typeof StatusCode];
@@ -404,6 +504,8 @@ export function statusCodeToString(status: StatusCode): string {
       return "Namespace not found";
     case StatusCode.Limit:
       return "At a limit";
+    case StatusCode.Forbidden:
+      return "Forbidden";
     default:
       // A newer server can send a status this SDK predates.
       return `Unknown status ${status as number}`;
@@ -1382,6 +1484,21 @@ export interface ClientOptions {
    * `{ maxAttempts: 1 }` turns retrying off.
    */
   retry?: Partial<RetryPolicy>;
+
+  /**
+   * The key to present on each connection (default: `FLO_API_KEY`, if set).
+   * Text that isn't a key throws InvalidApiKeyError when the client is made.
+   * The connection isn't encrypted, so a key goes only to a loopback address
+   * unless `trustedNetwork` is set.
+   */
+  apiKey?: string;
+
+  /**
+   * Only trusted hosts can reach the network between the client and the
+   * server, so a key may cross it unencrypted (default: whether
+   * `FLO_PLAINTEXT_CLIENTS` is `trusted-network`).
+   */
+  trustedNetwork?: boolean;
 }
 
 /**

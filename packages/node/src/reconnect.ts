@@ -14,6 +14,7 @@ import {
   UnexpectedEOFError,
   type Logger,
 } from "@floruntime/core";
+import { notForThisKey } from "./api-key.js";
 import type { FloClient } from "./client.js";
 import { newWorkerBackoff, pause } from "./poll-backoff.js";
 
@@ -51,7 +52,9 @@ export function closedSince(client: FloClient, seen: Seen): boolean {
  * a failed poll. Only the connection the worker saw fail is dropped: another
  * worker sharing the client may have redialed already. Returns false if
  * `signal` aborts first, or the client's owner closed it (a worker doesn't
- * reopen it, even if the owner connected it again).
+ * reopen it, even if the owner connected it again). Throws if the server
+ * refuses the client's key, or is now somewhere the key may not go: no retry
+ * changes that.
  */
 export async function reconnect(client: FloClient, signal: AbortSignal, logger: Logger, seen: Seen): Promise<boolean> {
   const wait = newWorkerBackoff();
@@ -62,6 +65,7 @@ export async function reconnect(client: FloClient, signal: AbortSignal, logger: 
       logger.warn(`Reconnected (attempt ${attempt})`);
       return true;
     } catch (err) {
+      if (notForThisKey(err)) throw err;
       const d = wait.next();
       logger.warn(`Reconnect attempt ${attempt} failed: ${err}; retrying in ${d} ms`);
       await pause(d, signal);
@@ -204,10 +208,13 @@ async function sendWithin(
         return false;
       }
       logger.warn(`Sending ${what} failed: ${err}; reconnecting to send it again`);
-      if (!(await reconnect(client, grace, logger, seen))) {
+      try {
+        if (await reconnect(client, grace, logger, seen)) continue;
         logger.error(gone);
-        return false;
+      } catch (cause) {
+        logger.error(`Dropped ${what}: ${cause}`);
       }
+      return false;
     }
   }
 }

@@ -57,6 +57,7 @@ import {
   sendDrainNotice,
   sendResult,
 } from "./reconnect.js";
+import { notForThisKey } from "./api-key.js";
 import crypto from "crypto";
 import os from "os";
 
@@ -100,6 +101,15 @@ export interface ActionWorkerConfig {
 
   /** How its connection retries refused-but-not-run requests (default: the client default). */
   retry?: Partial<RetryPolicy>;
+
+  /**
+   * The key its connection presents (default: `FLO_API_KEY`, if set).
+   * See `ClientOptions.apiKey`.
+   */
+  apiKey?: string;
+
+  /** Whether that key may leave this machine; see `ClientOptions.trustedNetwork`. */
+  trustedNetwork?: boolean;
 
   /**
    * Touch each run every sixth of its lease while the handler runs
@@ -354,7 +364,7 @@ export class ActionContext {
  * ```
  */
 export class ActionWorker {
-  private readonly config: Required<Omit<ActionWorkerConfig, 'logger'>>;
+  private readonly config: Required<Omit<ActionWorkerConfig, 'logger' | 'apiKey' | 'trustedNetwork'>>;
   private readonly logger: Logger;
   private client: FloClient | null = null;
   private readonly handlers: Map<string, ActionHandler> = new Map();
@@ -374,6 +384,9 @@ export class ActionWorker {
   private draining = false;
   /** The server is to be told of the drain: at its start, and after any re-registration. */
   private noticeDue = false;
+  // Out of config, and #private, so that inspecting a worker never prints it.
+  readonly #apiKey: string | undefined;
+  private readonly trustedNetwork: boolean | undefined;
   private readonly pendingTasks: Set<Promise<void>> = new Set();
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   /** The run start() is in, for close() to wait on. */
@@ -390,6 +403,9 @@ export class ActionWorker {
     if (!(heartbeatIntervalMs > 0 && heartbeatIntervalMs <= MAX_TIMER_MS)) {
       throw new RangeError(`heartbeatIntervalMs must be more than 0 and at most ${MAX_TIMER_MS}, not ${heartbeatIntervalMs}`);
     }
+
+    this.#apiKey = config.apiKey;
+    this.trustedNetwork = config.trustedNetwork;
 
     // Apply defaults
     this.config = {
@@ -465,7 +481,9 @@ export class ActionWorker {
    * returns, and it may be called again afterwards.
    *
    * start() fails with the limit error; a limit hit while running is
-   * logged and backed off.
+   * logged and backed off. A poll refused for the key (UnauthorizedError),
+   * its role (ForbiddenError) or its namespace (NoNamespaceError) ends the
+   * run, and start() rejects with that error.
    *
    * @throws Error if no handlers are registered
    * @throws Error if connection to server fails
@@ -497,6 +515,8 @@ export class ActionWorker {
         namespace: this.config.namespace,
         logger: this.logger,
         retry: this.config.retry,
+        apiKey: this.#apiKey,
+        trustedNetwork: this.trustedNetwork,
       });
       await this.client.connect();
       this.clientCloses = this.client.closes();
@@ -699,7 +719,7 @@ export class ActionWorker {
           if (this.leaving()) break;
           await this.recover(actionNames, err, connection);
           unproven = true;
-        } else if (isOutcomePending(err)) {
+        } else if (isOutcomePending(err) || notForThisKey(err)) {
           throw err;
         } else if (err instanceof ServerError && err.reason === Reason.WorkerDraining) {
           this.log("The server drained this worker; finishing its running work");

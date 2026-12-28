@@ -295,7 +295,7 @@ export class WorkflowOperations {
    * them or the run ends.
    *
    * @param runId - Run ID of the target workflow
-   * @param signalName - Signal type name
+   * @param signalName - Signal type name, at most 256 bytes
    * @param data - Signal payload (optional)
    * @param opts - Options (namespace)
    */

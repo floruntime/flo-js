@@ -343,6 +343,22 @@ export function serializeRequest(
   return buf;
 }
 
+/** Header flag: the payload ends with the client's key. */
+const REQUEST_HAS_KEY = 0x01;
+
+/** `request` with the client's key at its end. One request per connection carries it, the first. */
+export function withKey(request: Uint8Array, key: string): Uint8Array {
+  const text = new TextEncoder().encode(key);
+  const buf = new Uint8Array(request.length + text.length);
+  buf.set(request);
+  buf.set(text, request.length);
+  const view = new DataView(buf.buffer);
+  view.setUint32(4, buf.length - HEADER_SIZE, true);
+  buf[23] = buf[23]! | REQUEST_HAS_KEY;
+  view.setUint32(16, computeCRC32C(buf.subarray(0, HEADER_SIZE), buf.subarray(HEADER_SIZE)), true);
+  return buf;
+}
+
 /**
  * Parse a response header.
  * Returns [status, dataLen, requestId, crc, flags].

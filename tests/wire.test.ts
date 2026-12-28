@@ -44,7 +44,7 @@ describe("Wire Protocol", () => {
     });
 
     it("should have correct version", () => {
-      expect(VERSION).toBe(0x03);
+      expect(VERSION).toBe(0x04);
     });
 
     it("should have correct header size", () => {
@@ -137,7 +137,7 @@ describe("Wire Protocol", () => {
 
       // Version, then the pinned table hash at 24-31
       expect(request[22]).toBe(VERSION);
-      expect(view.getBigUint64(24, true)).toBe(0x3d5d24f04b93fe12n);
+      expect(view.getBigUint64(24, true)).toBe(0xc84007e59c007f95n);
     });
 
     it("should include namespace in payload", () => {
@@ -192,7 +192,7 @@ describe("Wire Protocol", () => {
 
     it("refuses an answer from another protocol version or table, naming both", () => {
       const cases: [number, bigint, string][] = [
-        [1, 0n, "flo: server protocol 1, client protocol 3: upgrade the client"],
+        [1, 0n, "flo: server protocol 1, client protocol 4: upgrade the client"],
         [
           VERSION,
           TABLE_HASH + 1n,
