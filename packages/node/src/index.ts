@@ -10,6 +10,7 @@ export * from "@floruntime/core";
 // Node.js specific exports
 export { FloClient } from "./client.js";
 export { TcpTransport, parseEndpoint, type TcpTransportOptions } from "./transport.js";
+export { InvalidApiKeyError, KeyOffLoopbackError } from "./api-key.js";
 export {
   ActionWorker,
   ActionContext,

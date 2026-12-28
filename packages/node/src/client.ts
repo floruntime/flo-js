@@ -33,6 +33,7 @@ import {
 } from "@floruntime/core";
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { passesSoon, passing } from "./passing.js";
 import { TcpTransport, type TcpTransportOptions } from "./transport.js";
 
 /**
@@ -43,6 +44,7 @@ export class FloClient {
   private readonly defaultNamespace: string;
   private readonly logger: Logger;
   private readonly retry: RetryPolicy;
+  private readonly timeoutMs: number;
   private requestId: bigint = 0n;
 
   /** KV operations */
@@ -78,6 +80,7 @@ export class FloClient {
   constructor(endpoint: string, options?: ClientOptions) {
     this.defaultNamespace = options?.namespace ?? "default";
     this.retry = normalizeRetryPolicy(options?.retry);
+    this.timeoutMs = options?.timeoutMs ?? 5000;
     
     // Resolve logger: explicit logger option > debug flag > silent
     if (options?.logger === true) {
@@ -92,6 +95,8 @@ export class FloClient {
       connectTimeoutMs: options?.timeoutMs ?? 5000,
       timeoutMs: options?.timeoutMs ?? 5000,
       logger: this.logger,
+      apiKey: options?.apiKey,
+      trustedNetwork: options?.trustedNetwork,
     };
 
     this.transport = new TcpTransport(endpoint, transportOpts);
@@ -108,7 +113,10 @@ export class FloClient {
   }
 
   /**
-   * Connect to the server.
+   * Connect to the server. With a key, this also waits until the server has
+   * judged it: a key the server refuses throws UnauthorizedError, and one it
+   * can't judge within 5 seconds, or `timeoutMs` if shorter, throws
+   * UnavailableError, which may pass.
    */
   async connect(): Promise<void> {
     await this.transport.connect();
@@ -167,7 +175,8 @@ export class FloClient {
 
   /**
    * Send a request to the server, sending it again as the retry policy
-   * allows while the server refuses it without running it.
+   * allows while the server refuses it without running it. What passes in
+   * moments is waited out for up to 5 seconds, however many tries that takes.
    * Used internally by KV and Queue operations.
    */
   async sendRequest(
@@ -178,12 +187,22 @@ export class FloClient {
     options: Uint8Array
   ): Promise<RawResponse> {
     const wait = new Backoff(this.retry.initialBackoffMs, this.retry.maxBackoffMs);
-    for (let attempt = 1; ; attempt++) {
+    let attempt = 1;
+    let until: number | undefined;
+    for (;;) {
       const resp = await this.sendOnce(opCode, namespace, key, value, options);
-      if (attempt >= this.retry.maxAttempts || !refusedUnrun(resp)) {
+      if (this.retry.maxAttempts <= 1 || !refusedUnrun(resp)) {
         return resp;
       }
-      const d = wait.next();
+      let d = wait.next();
+      if (passesSoon(resp)) {
+        until ??= performance.now() + Math.min(passing.withinMs, this.timeoutMs);
+        const left = until - performance.now();
+        if (left <= 0) return resp;
+        d = Math.min(d, left);
+      } else if (++attempt > this.retry.maxAttempts) {
+        return resp;
+      }
       this.logger.debug(`${opCode} refused (status ${resp.status}), not run: retrying in ${d}ms`);
       await new Promise((r) => setTimeout(r, d));
     }

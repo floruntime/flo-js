@@ -102,6 +102,8 @@ interface Seen {
   op: number;
   /** The request's payload after the header: namespace, key, value, options. */
   payload: Buffer;
+  /** The whole request, header included. */
+  frame: Buffer;
   /** When it arrived, performance.now(). */
   at: number;
 }
@@ -140,12 +142,16 @@ export function groupReportAnswer(applied: number, refused: { ms?: bigint; seq?:
 /** A group read's answer that took nothing. */
 export const noRecords = () => new Uint8Array(28);
 
+/** system.auth's answer: the key's state, no principal, and that a key is needed. */
+export const keyState = (state: number) => new Uint8Array([state, 0, 1]);
+
 /**
  * The answer an OK with no data stands for: no task for an await, an
  * expiry for a touch, nothing taken for a group read, a group made for a
  * create, every record applied for a group report, else empty.
  */
 export function okAnswer(op: number): Uint8Array {
+  if (op === OpCode.SystemAuth) return keyState(1);
   if (op === OpCode.ActionAwait) return noTask();
   if (op === OpCode.ActionTouch) return touchAnswer();
   if (op === OpCode.StreamGroupRead) return noRecords();
@@ -171,7 +177,8 @@ export async function fakeServer(script: (op: number, nth: number) => Answer) {
         if (buf.length < total) return;
         const op = buf.readUInt16LE(20);
         const id = buf.readBigUInt64LE(8);
-        seen.push({ op, payload: Buffer.from(buf.subarray(HEADER_SIZE, total)), at: performance.now() });
+        const whole = Buffer.from(buf.subarray(0, total));
+        seen.push({ op, frame: whole, payload: whole.subarray(HEADER_SIZE), at: performance.now() });
         buf = buf.subarray(total);
         const nth = counts.get(op) ?? 0;
         counts.set(op, nth + 1);

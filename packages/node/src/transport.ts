@@ -4,8 +4,17 @@
 
 import * as net from "node:net";
 import {
+  Backoff,
   ConnectionError,
+  DEFAULT_RETRY_POLICY,
   FloError,
+  IncompleteResponseError,
+  OpCode,
+  Ran,
+  Reason,
+  ServerError,
+  UnauthorizedError,
+  UnavailableError,
   StatusCode,
   createServerError,
   HEADER_SIZE,
@@ -18,12 +27,17 @@ import {
   type Transport,
   UnexpectedEOFError,
   computeCRC32C,
+  parseRawResponse,
   parseResponseHeader,
+  serializeRequest,
   requestBlockMs,
   requestTakesItems,
   type Logger,
   silentLogger,
+  withKey,
 } from "@floruntime/core";
+import { passing } from "./passing.js";
+import { KeyOffLoopbackError, isLoopback, resolveApiKey, resolveTrust } from "./api-key.js";
 
 /**
  * TCP transport options.
@@ -37,7 +51,21 @@ export interface TcpTransportOptions {
 
   /** Logger for debug/warning/error messages */
   logger?: Logger;
+
+  /** The key to present on connecting; see `ClientOptions.apiKey` */
+  apiKey?: string;
+
+  /** Whether a key may leave this machine; see `ClientOptions.trustedNetwork` */
+  trustedNetwork?: boolean;
 }
+
+/** What the server makes of a key, as system.auth's answer says it first. */
+const KEY_OK = 1;
+const KEY_BAD = 3;
+const KEY_UNSETTLED = 4;
+
+/** The transport's own request ids, far from the client's, which count up from 1. */
+const OWN_IDS = 1n << 63n;
 
 /**
  * Parse endpoint string into host and port.
@@ -84,7 +112,7 @@ export function parseEndpoint(endpoint: string): { host: string; port: number } 
  */
 export class TcpTransport implements Transport {
   private socket: net.Socket | null = null;
-  /** The dial in progress, which concurrent connect() calls share. */
+  /** The dial in progress, until the server has judged the key, which concurrent connect() calls share. */
   private connecting: Promise<void> | null = null;
   /** close() was called: a worker doesn't reopen a client its owner closed. */
   private closed = false;
@@ -105,6 +133,12 @@ export class TcpTransport implements Transport {
   // Received bytes not yet framed; chunks are joined only when a frame needs them.
   private received: Buffer[] = [];
   private receivedLen = 0;
+  // Why the server closed the connection, if it said so while no request waited.
+  private refusal: Error | null = null;
+  // #private, so that inspecting a client never prints it.
+  readonly #apiKey: string | undefined;
+  private readonly trustedNetwork: boolean;
+  private ownIds = OWN_IDS;
 
   constructor(endpoint: string, options?: TcpTransportOptions) {
     const { host, port } = parseEndpoint(endpoint);
@@ -113,11 +147,14 @@ export class TcpTransport implements Transport {
     this.connectTimeoutMs = options?.connectTimeoutMs ?? 5000;
     this.timeoutMs = options?.timeoutMs ?? 5000;
     this.logger = options?.logger ?? silentLogger;
+    this.#apiKey = resolveApiKey(options?.apiKey);
+    this.trustedNetwork = resolveTrust(options?.trustedNetwork);
   }
 
   async connect(): Promise<void> {
     this.closed = false;
-    if (this.socket) {
+    // The socket is there before the key has been judged.
+    if (this.socket && !this.connecting) {
       return;
     }
     // Callers sharing this transport wait on one dial, not one each.
@@ -134,7 +171,7 @@ export class TcpTransport implements Transport {
    * already redialed, this just connects to the new one.
    */
   async redial(generation?: number): Promise<void> {
-    if (this.socket && (generation === undefined || generation === this.generation)) {
+    if (this.socket && !this.connecting && (generation === undefined || generation === this.generation)) {
       const socket = this.socket;
       this.failAll(socket, new UnexpectedEOFError("connection dropped to redial"));
       socket.destroy();
@@ -157,7 +194,56 @@ export class TcpTransport implements Transport {
     return this.closeCount;
   }
 
-  private dial(): Promise<void> {
+  private async dial(): Promise<void> {
+    const deadline = performance.now() + this.connectTimeoutMs;
+    await this.open();
+    if (this.#apiKey === undefined) return;
+    const socket = this.socket;
+    try {
+      await this.showKey(this.#apiKey, deadline);
+    } catch (err) {
+      if (socket) {
+        this.failAll(socket, new UnexpectedEOFError("connection closed"));
+        socket.destroy();
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Presents the key, and returns once the server accepts it. The server
+   * closes a connection that shows no key soon, so this doesn't wait for the
+   * first request.
+   */
+  private async showKey(key: string, deadline: number): Promise<void> {
+    const until = Math.min(deadline, performance.now() + passing.withinMs);
+    const wait = new Backoff(DEFAULT_RETRY_POLICY.initialBackoffMs, DEFAULT_RETRY_POLICY.maxBackoffMs);
+    const none = new Uint8Array(0);
+    const behind = () => keyError(new UnavailableError("the server doesn't know this key yet: try again, and check the key if that lasts"), Reason.KeysBehind);
+    for (let asked = false; ; asked = true) {
+      const request = serializeRequest(++this.ownIds, OpCode.SystemAuth, none, none, none, none);
+      let answer: Uint8Array;
+      try {
+        answer = await this.exchange(asked ? request : withKey(request, key), Math.max(1, Math.ceil(deadline - performance.now())));
+      } catch (err) {
+        // What ran out is the wait for the key.
+        throw asked && err instanceof TimeoutError ? behind() : err;
+      }
+      const { status, data } = parseRawResponse(answer.subarray(0, HEADER_SIZE), answer.subarray(HEADER_SIZE));
+      if (status !== StatusCode.OK) throw createServerError(status, data);
+      if (data[0] === KEY_OK) return;
+      if (data[0] === KEY_BAD) {
+        throw keyError(new UnauthorizedError("the server doesn't accept this key"), Reason.BadKey);
+      }
+      if (data[0] !== KEY_UNSETTLED) throw new IncompleteResponseError(`key state ${data[0]}`);
+      // No time to ask again after the wait.
+      const d = wait.next();
+      if (until - performance.now() <= d) throw behind();
+      await new Promise((r) => setTimeout(r, d));
+    }
+  }
+
+  private open(): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       const socket = new net.Socket();
       let connected = false;
@@ -178,12 +264,21 @@ export class TcpTransport implements Transport {
           reject(new NotConnectedError());
           return;
         }
+        // Judged by the address reached, never the name given: a name can
+        // point anywhere.
+        const peer = this.peerAddress(socket);
+        if (this.#apiKey !== undefined && !this.trustedNetwork && !isLoopback(peer)) {
+          socket.destroy();
+          reject(new KeyOffLoopbackError(peer ?? this.host));
+          return;
+        }
         // A half-open connection is found by the OS rather than left to hang.
         socket.setKeepAlive(true, 30_000);
         this.socket = socket;
         this.generation += 1;
         this.received = [];
         this.receivedLen = 0;
+        this.refusal = null;
         socket.on("data", (chunk: Buffer) => this.onData(chunk));
         socket.on("error", (err) => this.failAll(socket, new UnexpectedEOFError(err.message)));
         socket.on("close", () => this.failAll(socket, new UnexpectedEOFError("connection closed")));
@@ -204,9 +299,14 @@ export class TcpTransport implements Transport {
     });
   }
 
+  private peerAddress(socket: net.Socket): string | undefined {
+    return socket.remoteAddress;
+  }
+
   async close(): Promise<void> {
     this.closed = true;
     this.closeCount += 1;
+    this.refusal = null;
     if (this.socket) {
       const socket = this.socket;
       this.failAll(socket, new UnexpectedEOFError("connection closed"));
@@ -220,13 +320,16 @@ export class TcpTransport implements Transport {
   }
 
   async sendAndReceive(data: Uint8Array): Promise<Uint8Array> {
-    if (!this.socket || this.socket.destroyed) {
-      throw new NotConnectedError();
-    }
+    return this.exchange(data, this.timeoutMs + requestBlockMs(data));
+  }
 
+  /** Send a request and wait at most `deadlineMs` for its answer. */
+  private async exchange(data: Uint8Array, deadlineMs: number): Promise<Uint8Array> {
+    if (!this.socket || this.socket.destroyed) {
+      throw this.refusal ?? new NotConnectedError();
+    }
     const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
     const requestId = view.getBigUint64(8, true);
-    const deadlineMs = this.timeoutMs + requestBlockMs(data);
     if (this.pending.has(requestId)) {
       throw new FloError(`flo: request id ${requestId} is already in flight`);
     }
@@ -295,10 +398,13 @@ export class TcpTransport implements Transport {
       const payload = result.subarray(HEADER_SIZE);
       const pending = this.pending.get(requestId);
       if (!pending) {
-        // A request the server could not parse is answered with id 0, and
-        // the server then closes; tell every caller why.
+        // A request the server could not parse is answered with id 0, as is
+        // a connection it won't take, and the server then closes; tell every
+        // caller why, or the next one if none waits.
         if (requestId === 0n && status !== StatusCode.OK) {
-          this.failAndDestroy(createServerError(status, payload));
+          const err = createServerError(status, payload);
+          if (this.pending.size === 0) this.refusal = err;
+          this.failAndDestroy(err);
           return;
         }
         if (this.abandoned.get(requestId)) {
@@ -344,4 +450,10 @@ export class TcpTransport implements Transport {
     this.pending.clear();
     for (const p of pending) p.reject(err);
   }
+}
+
+function keyError(err: ServerError, reason: Reason): ServerError {
+  err.reason = reason;
+  err.ran = Ran.No;
+  return err;
 }

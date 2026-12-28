@@ -91,6 +91,11 @@ jobs:
           cd "$RUNNER_TEMP"
           chmod +x flo-bin/flo
           echo "FLO_BINARY=$RUNNER_TEMP/flo-bin/flo" >> "$GITHUB_ENV"
+          # The first admin's key on both servers, and the live tests' own.
+          FLO_ADMIN_KEY=$(./flo-bin/flo auth key generate)
+          echo "::add-mask::$FLO_ADMIN_KEY"
+          echo "FLO_LIVE_API_KEY=$FLO_ADMIN_KEY" >> "$GITHUB_ENV"
+          export FLO_ADMIN_KEY
           mkdir -p flo-data flo-expiry-data
           printf '[workers]\nheartbeat_timeout_ms = 1000\nremove_after_ms = 1000\n' > flo-expiry.toml
           ./flo-bin/flo server start --port 4453 --shards 12 --data-dir "$RUNNER_TEMP/flo-data" > flo-server.log 2>&1 &
@@ -104,6 +109,17 @@ jobs:
             [ $up = 1 ] || { echo "flo server on $port did not start"; cat flo-server.log flo-expiry-server.log; exit 1; }
           done
 
+      # The server's operator makes them: a client with a key may make only 32
+      # itself, fewer than there are tests.
+      - name: Make the live tests' namespaces
+        run: |
+          cd "$RUNNER_TEMP"
+          made=
+          for i in $(seq 1 120); do
+            ./flo-bin/flo ns create "live-$i" --data-dir "$RUNNER_TEMP/flo-data" > /dev/null
+            made=$made,live-$i
+          done
+          echo "FLO_LIVE_NAMESPACES=${made#,}" >> "$GITHUB_ENV"
       # CI=1 turns a missing server or ops.json into a failure, not a skip.
       - run: pnpm exec vitest run
         env:

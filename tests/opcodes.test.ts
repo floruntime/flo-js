@@ -10,8 +10,8 @@ import { OpCode } from "@floruntime/core";
 const codes = Object.values(OpCode) as number[];
 
 describe("OpCode", () => {
-  it("drops the retired namespace settings ops, 0x014 and 0x015", () => {
-    expect(codes).not.toContain(0x014);
+  it("drops the retired namespace settings ops, one of whose codes namespace.alter has now", () => {
+    expect(OpCode.NamespaceAlter).toBe(0x014);
     expect(codes).not.toContain(0x015);
     expect(Object.keys(OpCode).some((n) => n.startsWith("NamespaceConfig"))).toBe(false);
   });
